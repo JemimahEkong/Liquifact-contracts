@@ -33,32 +33,90 @@ short routing symbol passed with `symbol_short!(...)`, such as `funded` or
 
 ## Event Catalog
 
-The current contract defines 20 event structs.
+The contract currently defines **32 event structs** with `#[contractevent]`.
 
-| Rust event | `name` symbol | Entrypoint(s) |
-|---|---:|---|
-| `EscrowInitialized` | `escrow_ii` | `init` |
-| `MaxUniqueInvestorsCapLowered` | `inv_cap` | `lower_max_unique_investors` |
-| `EscrowFunded` | `funded` | `fund`, `fund_with_commitment` |
-| `EscrowSettled` | `escrow_sd` | `settle` |
-| `MaturityUpdatedEvent` | `maturity` | `update_maturity` |
-| `AdminTransferredEvent` | `admin` | `accept_admin` |
-| `AdminProposedEvent` | `adm_prop` | `propose_admin`, `transfer_admin` |
-| `DeprecatedTransferAdminUsed` | `depr_xfer` | `transfer_admin` |
-| `BeneficiaryRotated` | `ben_rot` | `rotate_beneficiary` |
-| `FundingTargetUpdated` | `fund_tgt` | `update_funding_target` |
-| `LegalHoldChanged` | `legalhld` | `set_legal_hold`, `clear_legal_hold` |
-| `CollateralRecordedEvt` | `coll_rec` | `record_sme_collateral_commitment` |
-| `SmeWithdrew` | `sme_wd` | `withdraw` |
-| `InvestorPayoutClaimed` | `inv_claim` | `claim_investor_payout` |
-| `FundingCancelled` | `fund_can` | `cancel_funding` |
-| `InvestorRefundedEvt` | `refunded` | `refund` |
-| `TreasuryDustSwept` | `dust_sw` | `sweep_terminal_dust` |
-| `PrimaryAttestationBound` | `att_bind` | `bind_primary_attestation_hash` |
-| `AttestationDigestAppended` | `att_app` | `append_attestation_digest` |
-| `AllowlistEnabledChanged` | `al_ena` | `set_allowlist_active` |
-| `InvestorAllowlistChanged` | `al_set` | `set_investor_allowlisted`, `set_investors_allowlisted` |
-| `InvestorAllowlistBatchApplied` | `al_batch` | `set_investors_allowlisted` |
+### Event Symbol Map (Name → Symbol)
+
+Indexers should filter on `topic[1]` (the `name` field) for routing; `topic[0]` is
+the fixed Soroban-generated topic from the struct name.
+
+| `name` symbol | Rust Event Struct | Emitting Entrypoint(s) | batch? | topic[0] (fixed) |
+|---|---|---|---|---|
+| `escrow_ii` | `EscrowInitialized` | `init` | — | `escrow_initialized` |
+| `inv_cap` | `MaxUniqueInvestorsCapLowered` | `lower_max_unique_investors` | — | `max_unique_investors_cap_lowered` |
+| `funded` | `EscrowFunded` | `fund`, `fund_with_commitment`, `fund_batch` | yes (N) | `escrow_funded` |
+| `part_set` | `EscrowPartialSettle` | `partial_settle` | — | `escrow_partial_settle` |
+| `escrow_sd` | `EscrowSettled` | `settle` | — | `escrow_settled` |
+| `maturity` | `MaturityUpdatedEvent` | `update_maturity` | — | `maturity_updated_event` |
+| `mtry_max` | `MaturityMaxHorizonUpdated` | `update_maturity_max_horizon` | — | `maturity_max_horizon_updated` |
+| `admin` | `AdminTransferredEvent` | `accept_admin` | — | `admin_transferred_event` |
+| `adm_prop` | `AdminProposedEvent` | `propose_admin`, `transfer_admin` | — | `admin_proposed_event` |
+| `adm_can` | `AdminProposalCancelled` | `cancel_pending_admin` | — | `admin_proposal_cancelled` |
+| `depr_xfer` | `DeprecatedTransferAdminUsed` | `transfer_admin` | — | `deprecated_transfer_admin_used` |
+| `ben_rot` | `BeneficiaryRotated` | `rotate_beneficiary` | — | `beneficiary_rotated` |
+| `fund_tgt` | `FundingTargetUpdated` | `update_funding_target` | — | `funding_target_updated` |
+| `legalhld` | `LegalHoldChanged` | `set_legal_hold`, `clear_legal_hold`, `clear_legal_hold_after_delay` | — | `legal_hold_changed` |
+| `lh_req` | `LegalHoldClearRequested` | `request_clear_legal_hold` | — | `legal_hold_clear_requested` |
+| `coll_rec` | `CollateralRecordedEvt` | `record_sme_collateral_commitment` | — | `collateral_recorded_evt` |
+| *(none)* | `CollateralClearedEvt` | `clear_sme_collateral_commitment` | — | `collateral_cleared_evt` |
+| `sme_wd` | `SmeWithdrew` | `withdraw` | — | `sme_withdrew` |
+| `inv_claim` | `InvestorPayoutClaimed` | `claim_investor_payout` | — | `investor_payout_claimed` |
+| `fund_can` | `FundingCancelled` | `cancel_funding` | — | `funding_cancelled` |
+| `refunded` | `InvestorRefundedEvt` | `refund` | — | `investor_refunded_evt` |
+| `reg_rebind` | `RegistryRefRebound` | `rebind_registry_ref` | — | `registry_ref_rebound` |
+| `dust_sw` | `TreasuryDustSwept` | `sweep_terminal_dust` | — | `treasury_dust_swept` |
+| `att_bind` | `PrimaryAttestationBound` | `bind_primary_attestation_hash` | — | `primary_attestation_bound` |
+| `att_app` | `AttestationDigestAppended` | `append_attestation_digest` | — | `attestation_digest_appended` |
+| `att_rev` | `AttestationDigestRevoked` | `revoke_attestation_digest`, `revoke_attestation_digests` | yes (N) | `attestation_digest_revoked` |
+| `att_unrev` | `AttestationDigestUnrevoked` | `unrevoke_attestation_digest` | — | `attestation_digest_unrevoked` |
+| `al_ena` | `AllowlistEnabledChanged` | `set_allowlist_active` | — | `allowlist_enabled_changed` |
+| `al_set` | `InvestorAllowlistChanged` | `set_investor_allowlisted`, `set_investors_allowlisted` | yes (N) | `investor_allowlist_changed` |
+| `lh_cancel` | `LegalHoldClearCancelled` | `cancel_clear_legal_hold` | — | `legal_hold_clear_cancelled` |
+| `upgrade`  | `ContractUpgraded` | `upgrade` | — | `contract_upgraded` |
+
+> **Note on `collateral_cleared_evt`**: `CollateralClearedEvt` does **not** have a
+> `name` topic field — its only topic is `invoice_id`.  Indexers must filter by
+> `topic[0] == "collateral_cleared_evt"` to detect collateral clearance.
+
+### Intentionally Reused Symbols
+
+The following symbols appear on multiple entrypoints sharing the **same event struct**
+(intentional — not collisions):
+
+| Symbol | Event Struct | Entrypoints | Rationale |
+|---|---|---|---|
+| `funded` | `EscrowFunded` | `fund`, `fund_with_commitment`, `fund_batch` | All three are fund operations producing the same event shape. `fund_batch` emits N events in sequence. |
+| `al_set` | `InvestorAllowlistChanged` | `set_investor_allowlisted`, `set_investors_allowlisted` | The batch entrypoint (`set_investors_allowlisted`) iterates per-investor, emitting one event per address. Both write the same storage key; the symbol is reused intentionally so indexers can treat single and batch uniformly. |
+| `adm_prop` | `AdminProposedEvent` | `propose_admin`, `transfer_admin` | The deprecated `transfer_admin` shim delegates to `propose_admin`; both emit the same proposal event. |
+| `depr_xfer` | `DeprecatedTransferAdminUsed` | `transfer_admin` | Separate observability event emitted by `transfer_admin` in addition to `adm_prop`, so indexers can flag deprecated usage. |
+| `att_rev` | `AttestationDigestRevoked` | `revoke_attestation_digest`, `revoke_attestation_digests` | Single and batch revocation both emit `AttestationDigestRevoked` with the same shape. Batch emits N events. |
+| `legalhld` | `LegalHoldChanged` | `set_legal_hold`, `clear_legal_hold`, `clear_legal_hold_after_delay` | All three toggle the same legal-hold flag. |
+
+### Reviewer Guidance for Event Changes
+
+When adding or modifying events, follow these rules:
+
+1. **Every new event must have a unique `name` symbol.** Check
+   `escrow/src/tests/coverage.rs` for the existing symbol map test.
+
+2. **Do not reuse a symbol across different event structs.** If two entrypoints
+   should emit the same event shape, they must emit the **same Rust struct**.
+   If the semantics differ, create a separate struct with a different symbol.
+
+3. **Batch operations must reuse the per-item symbol** (see `al_set`, `funded`,
+   `att_rev`).  Do not invent a separate "batch done" symbol — if a batch
+   completion marker is needed, document it as a separate additive event
+   (e.g. `InvestorAllowlistBatchApplied` / `al_batch`).
+
+4. **Topic 0 is generated from the Rust struct name** in snake_case.  Do not
+   rename event structs without updating indexer filters that rely on
+   `topic[0]`.
+
+5. **Run `test_all_event_symbols_are_unique_across_struct_types`** after any
+   event addition or rename to confirm no accidental collisions.
+
+6. **Keep `docs/EVENT_SCHEMA.md` in sync** with the struct definitions in
+   `lib.rs` — the symbol map table above is the canonical cross-reference.
 
 ## Complete Topic And Data Layout
 
@@ -144,7 +202,6 @@ Data:
 | `yield_bps` | `i64` |
 | `maturity` | `u64` |
 | `settled_at_ledger_timestamp` | `u64` |
-| `settle_pool` | `i128` |
 
 ### `MaturityUpdatedEvent`
 
@@ -207,22 +264,17 @@ Data:
 | `current_admin` | `Address` |
 | `pending_admin` | `Address` |
 
-### `DeprecatedTransferAdminUsed`
+### `DeprecatedTransferAdminUsed` *(planned — `#[contractevent]` not yet defined)*
 
-Emitted after successful `transfer_admin` (the deprecated one-step admin
-transfer shim). The shim still delegates to `propose_admin`, which emits
-[`AdminProposedEvent`](#adminproposedevent) as its primary signal; this
-event is published **in addition to** that proposal event, in the same
-transaction, after it. The extra event is purely **observability**:
-handover behavior is unchanged and no new authority is granted beyond
-what `propose_admin` already exposes.
+This event is specified in this schema but the corresponding
+`#[contractevent]` struct and emission code have **not yet been
+implemented** in `escrow/src/lib.rs`.  Planned for a future release.
 
-Operators can aggregate this event over a deployment window to count
-integrations still calling the legacy `transfer_admin` shim and drive
-them to the canonical `propose_admin` → `accept_admin` two-step flow
-before the shim is removed.
+Once implemented, it will be emitted after successful `transfer_admin`
+(the deprecated one-step admin transfer shim) in addition to the
+`AdminProposedEvent` emitted by the shim's delegation to `propose_admin`.
 
-Topics:
+Planned topics:
 
 | Index | Field | Type | Value |
 |---:|---|---|---|
@@ -230,16 +282,11 @@ Topics:
 | 1 | `name` | `Symbol` | `depr_xfer` |
 | 2 | `invoice_id` | `Symbol` | Escrow invoice id |
 
-Data:
+Planned data:
 
 | Field | Type | Notes |
 |---|---|---|
-| `proposed_address` | `Address` | The address proposed via the deprecated shim; equals `pending_admin` on the prior `AdminProposedEvent` emitted in the same transaction. |
-
-On the rejection path (for example, when the proposed address equals the
-current admin), `propose_admin` aborts with a typed error and neither
-`AdminProposedEvent` nor `DeprecatedTransferAdminUsed` is published.
-Failed shim calls therefore cannot pollute the legacy-usage count.
+| `proposed_address` | `Address` | The address proposed via the deprecated shim. |
 
 ### `BeneficiaryRotated`
 
@@ -485,32 +532,31 @@ Data:
 | `investor` | `Address` | Updated investor |
 | `allowed` | `u32` | `1` = allowed, `0` = blocked |
 
-### `InvestorAllowlistBatchApplied`
+### `InvestorAllowlistBatchApplied` *(planned — `#[contractevent]` not yet defined)*
 
-Emitted once per `set_investors_allowlisted` call, after all per-investor
-`InvestorAllowlistChanged` (`al_set`) events have been emitted. Allows indexers
-to identify completed batch operations without counting individual `al_set`
-events. Supplements — does not replace — the per-investor events.
+This event is specified in this schema but the corresponding
+`#[contractevent]` struct and emission code have **not yet been
+implemented** in `escrow/src/lib.rs`.  Planned for a future release.
 
-Topics:
+Once implemented, it will be emitted once per `set_investors_allowlisted`
+call, after all per-investor `InvestorAllowlistChanged` (`al_set`) events.
+Allows indexers to identify completed batch operations without counting
+individual `al_set` events.
+
+Planned topics:
 
 | Index | Field | Type | Value |
 |---:|---|---|---|
 | 0 | fixed event topic | `Symbol` | `investor_allowlist_batch_applied` |
 | 1 | `name` | `Symbol` | `al_batch` |
 
-Data:
+Planned data:
 
 | Field | Type | Values |
 |---|---|---|
 | `invoice_id` | `Symbol` | Escrow invoice id |
-| `batch_size` | `u32` | Number of investors processed (`1`–`MAX_INVESTOR_ALLOWLIST_BATCH`) |
+| `batch_size` | `u32` | Number of investors processed |
 | `allowed` | `u32` | `1` = allowed, `0` = blocked |
-
-**Indexer guidance:** filter on `topic[1] == "al_batch"` to detect batch
-operations. `batch_size` equals the count of `al_set` events emitted in the
-same transaction. Existing indexers that only consume `al_set` remain fully
-compatible — `al_batch` is purely additive.
 
 ## Nested Types
 
@@ -556,13 +602,9 @@ Status values:
   KYC status, or legal enforceability. They are metadata/audit records emitted
   after the corresponding authenticated write succeeds.
 - For admin handover routing, treat `AdminProposedEvent` as the **canonical
-  two-step** signal (`propose_admin`). When an `AdminProposedEvent` is
-  immediately followed by a `DeprecatedTransferAdminUsed` in the same
-  transaction, the proposal originated from the legacy one-step `transfer_admin`
-  shim. Operators driving the deprecation should count occurrences of
-  `DeprecatedTransferAdminUsed` per `(contractId, invoice_id)` and notify
-  remaining callers until the count is zero for a full release window before
-  the shim entrypoint is removed.
+  two-step** signal (`propose_admin`).  The deprecated `transfer_admin` shim
+  also emits `DeprecatedTransferAdminUsed` / `depr_xfer` to distinguish
+  shim-originated proposals.
 
 ## Security And State Invariants
 
@@ -575,8 +617,7 @@ Status values:
   contribution zeroing before emission.
 - Event emission is O(1) for all entrypoints except
   `set_investors_allowlisted`, which emits O(n) `InvestorAllowlistChanged`
-  events for `n <= MAX_INVESTOR_ALLOWLIST_BATCH` followed by exactly one
-  `InvestorAllowlistBatchApplied` event.
+  events for `n <= MAX_INVESTOR_ALLOWLIST_BATCH`.
 
 ## Changelog
 
@@ -586,4 +627,6 @@ Status values:
 | 2026-05-27 | v0.2 | Added initialization references and investor-cap event notes |
 | 2026-05-31 | v0.3 | Issue #272: replaced drifted reference with complete `#[contractevent]` topic and data layout from `escrow/src/lib.rs` |
 | 2026-06-24 | v0.4 | Added `settled_at_ledger_timestamp` field to `EscrowSettled` event; added `is_settleable` view |
-| 2026-06-26 | v0.5 | Issue #379: Added `InvestorAllowlistBatchApplied` (`al_batch`) event emitted once per `set_investors_allowlisted` call for indexer disambiguation |
+| 2026-06-26 | v0.5 | Issue #379: Added `InvestorAllowlistBatchApplied` (`al_batch`) event specification (not yet implemented) |
+| 2026-06-26 | v0.6 | Issue #event-test: Added event symbol map, reviewer guidance, documented `al_set` intentional reuse; marked `DeprecatedTransferAdminUsed` and `InvestorAllowlistBatchApplied` as planned; added missing events (`EscrowPartialSettle`, `CollateralClearedEvt`, `LegalHoldClearRequested`, `LegalHoldClearCancelled`, `RegistryRefRebound`); removed `settle_pool` from `EscrowSettled` (field does not exist in struct) |
+| 2026-06-29 | v0.7 | Production bug fixes: renamed 3rd `AdminProposalCancelled` → `DeprecatedTransferAdminUsed`; fixed `EscrowInitialized.name` symbol `escrow` → `escrow_ii`; added missing `#[contractevent]` structs (`AttestationDigestUnrevoked`, `ContractUpgraded`, `MaturityMaxHorizonUpdated`); `DeprecatedTransferAdminUsed` is now emitted (no longer planned); marked `LegalHoldClearDelayUpdated` as dead code; updated event count to 32 |

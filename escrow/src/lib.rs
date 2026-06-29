@@ -792,6 +792,16 @@ pub struct MaturityUpdatedEvent {
 }
 
 #[contractevent]
+pub struct MaturityMaxHorizonUpdated {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub old_horizon: u64,
+    pub new_horizon: u64,
+}
+
+#[contractevent]
 pub struct AdminTransferredEvent {
     #[topic]
     pub name: Symbol,
@@ -810,15 +820,6 @@ pub struct AdminProposedEvent {
     pub pending_admin: Address,
 }
 
-#[contractevent]
-pub struct AdminProposalCancelled {
-    #[topic]
-    pub name: Symbol,
-    #[topic]
-    pub invoice_id: Symbol,
-    pub cancelled_pending: Address,
-}
-
 /// Emitted by [`LiquifactEscrow::transfer_admin`] (the deprecated one-step
 /// admin transfer shim) so indexers and operators can flag integrators
 /// still using the legacy single-step path.
@@ -832,17 +833,16 @@ pub struct AdminProposalCancelled {
 /// is removed.
 ///
 /// # Fields
-/// - `name`: hardcoded `adm_can` symbol.
+/// - `name`: hardcoded `depr_xfer` symbol.
 /// - `invoice_id`: escrow invoice identifier.
-/// - `cancelled_pending`: the address whose nomination was revoked; it can no longer
-///   call [`LiquifactEscrow::accept_admin`].
+/// - `proposed_address`: the address that was passed through the deprecated shim.
 #[contractevent]
-pub struct AdminProposalCancelled {
+pub struct DeprecatedTransferAdminUsed {
     #[topic]
     pub name: Symbol,
     #[topic]
     pub invoice_id: Symbol,
-    pub cancelled_pending: Address,
+    pub proposed_address: Address,
 }
 
 #[contractevent]
@@ -875,7 +875,10 @@ pub struct LegalHoldClearRequested {
     pub clearable_at: u64,
 }
 
+#[allow(dead_code)]
 #[contractevent]
+/// NOTE: Defined but never emitted — no `update_legal_hold_clear_delay` setter
+/// exists yet.  Marked as dead code; remove or wire up when the feature is added.
 pub struct LegalHoldClearDelayUpdated {
     #[topic]
     pub name: Symbol,
@@ -937,66 +940,19 @@ pub struct InvestorPayoutClaimed {
 }
 
 #[contractevent]
-pub struct FundingCancelled {
-    #[topic]
-    pub name: Symbol,
-    #[topic]
-    pub invoice_id: Symbol,
-    pub funded_amount: i128,
-}
-
-#[contractevent]
-pub struct InvestorRefundedEvt {
-    #[topic]
-    pub name: Symbol,
-    #[topic]
-    pub investor: Address,
-    #[topic]
-    pub invoice_id: Symbol,
-    pub amount: i128,
-}
-
-#[contractevent]
-pub struct RegistryRefRebound {
-    #[topic]
-    pub name: Symbol,
-    #[topic]
-    pub invoice_id: Symbol,
-    /// New registry hint; `None` clears the stored value.
-    pub registry: Option<Address>,
-}
-
-#[contractevent]
-pub struct TreasuryDustSwept {
-
-    #[topic]
-    pub name: Symbol,
-    pub invoice_id: Symbol,
-    pub token: Address,
-    pub amount: i128,
-}
-
-#[contractevent]
-pub struct PrimaryAttestationBound {
-    #[topic]
-    pub name: Symbol,
-    pub invoice_id: Symbol,
-    pub digest: BytesN<32>,
-}
-
-#[contractevent]
-pub struct AttestationDigestAppended {
-    #[topic]
-    pub name: Symbol,
-    pub invoice_id: Symbol,
-    pub index: u32,
-    pub digest: BytesN<32>,
-}
-
-#[contractevent]
 pub struct AttestationDigestRevoked {
     #[topic]
     pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub index: u32,
+}
+
+#[contractevent]
+pub struct AttestationDigestUnrevoked {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
     pub invoice_id: Symbol,
     pub index: u32,
 }
@@ -1026,6 +982,71 @@ pub struct LegalHoldClearCancelled {
     pub name: Symbol,
     #[topic]
     pub invoice_id: Symbol,
+}
+
+#[contractevent]
+pub struct ContractUpgraded {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+pub struct FundingCancelled {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub funded_amount: i128,
+}
+
+#[contractevent]
+pub struct InvestorRefundedEvt {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub investor: Address,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub amount: i128,
+}
+
+#[contractevent]
+pub struct RegistryRefRebound {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    pub registry: Option<Address>,
+}
+
+#[contractevent]
+pub struct TreasuryDustSwept {
+
+    #[topic]
+    pub name: Symbol,
+    pub invoice_id: Symbol,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+pub struct PrimaryAttestationBound {
+    #[topic]
+    pub name: Symbol,
+    pub invoice_id: Symbol,
+    pub digest: BytesN<32>,
+}
+
+#[contractevent]
+pub struct AttestationDigestAppended {
+    #[topic]
+    pub name: Symbol,
+    pub invoice_id: Symbol,
+    pub index: u32,
+    pub digest: BytesN<32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,7 +1313,7 @@ impl LiquifactEscrow {
 
         let has_maturity_lock = maturity != 0;
         EscrowInitialized {
-            name: symbol_short!("escrow"),
+            name: symbol_short!("escrow_ii"),
             escrow: env
                 .storage()
                 .instance()
@@ -3723,7 +3744,14 @@ impl LiquifactEscrow {
     /// [`LiquifactEscrow::accept_admin`] before admin authority changes.
     #[deprecated(note = "use propose_admin followed by accept_admin")]
     pub fn transfer_admin(env: Env, new_admin: Address) -> InvoiceEscrow {
-        Self::propose_admin(env.clone(), new_admin, None);
+        let invoice_id = Self::get_escrow(env.clone()).invoice_id;
+        Self::propose_admin(env.clone(), new_admin.clone(), None);
+        DeprecatedTransferAdminUsed {
+            name: symbol_short!("depr_xfer"),
+            invoice_id,
+            proposed_address: new_admin,
+        }
+        .publish(&env);
         Self::get_escrow(env)
     }
 

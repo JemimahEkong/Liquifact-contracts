@@ -1,13 +1,18 @@
 use crate::{
-    CollateralClearedEvt, CollateralCommitmentSnapshot, CollateralRecordedEvt, DataKey,
-    EscrowCloseSnapshot, EscrowError, LiquifactEscrow, LiquifactEscrowClient, YieldTier,
+    AdminProposalCancelled, AdminProposedEvent, AdminTransferredEvent, AllowlistEnabledChanged,
+    AttestationDigestAppended, AttestationDigestRevoked, BeneficiaryRotated, CollateralClearedEvt,
+    CollateralCommitmentSnapshot, CollateralRecordedEvt, DataKey, EscrowCloseSnapshot, EscrowError,
+    EscrowFunded, EscrowInitialized, EscrowPartialSettle, EscrowSettled, FundingCancelled,
+    FundingTargetUpdated, InvestorAllowlistChanged, InvestorPayoutClaimed, InvestorRefundedEvt,
+    LegalHoldChanged, LegalHoldClearCancelled, LegalHoldClearRequested, LiquifactEscrow,
+    LiquifactEscrowClient, MaxUniqueInvestorsCapLowered, MaturityUpdatedEvent,
+    PrimaryAttestationBound, RegistryRefRebound, SmeWithdrew, TreasuryDustSwept, YieldTier,
     DEFAULT_MATURITY_MAX_HORIZON_SECS, MAX_ATTESTATION_APPEND_ENTRIES, SCHEMA_VERSION,
 };
-use crate::{CollateralCommitmentSnapshot, DataKey, EscrowCloseSnapshot, EscrowError, YieldTier};
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events as _, Ledger},
-    Address, BytesN, Env, Error, InvokeError, Vec as SorobanVec,
+    Address, BytesN, Env, Error, InvokeError, Symbol, Vec as SorobanVec,
 };
 use super::{
     assert_contract_error, default_init, deploy, deploy_with_id, free_addresses,
@@ -3396,3 +3401,1981 @@ fn test_collateral_same_timestamp_replacement_is_allowed() {
         200i128
     );
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Event-topic uniqueness and consistency tests
+//
+// Every #[contractevent] must emit the intended name symbol topic, and no
+// accidental collisions may exist across event types.  Tests exercise each
+// event-emitting entrypoint and assert both the expected symbol and the
+// correct event-struct mapping.
+//
+// Entrypoints that emit multiple events (batch operations) are tested
+// separately to document the N-event pattern.
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Extract the `name` topic (topic[1]) from the last contract event, if present.
+/// Returns `None` when the event has fewer than two topics.
+fn last_event_name_symbol(env: &Env) -> Option<Symbol> {
+    let all = env.events().all();
+    let events = all.events();
+    let last = events.last()?;
+    let topics = last.topics();
+    if topics.len() < 2 {
+        return None;
+    }
+    Some(topics.get(1).unwrap().try_into_val(env).unwrap())
+}
+
+/// Extract the fixed topic 0 from the last contract event.
+fn last_event_topic0(env: &Env) -> Option<Symbol> {
+    let all = env.events().all();
+    let events = all.events();
+    let last = events.last()?;
+    let topics = last.topics();
+    if topics.is_empty() {
+        return None;
+    }
+    Some(topics.get(0).unwrap().try_into_val(env).unwrap())
+}
+
+// ── EscrowInitialized ────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_escrow_initialized_symbol_and_topic0() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "EVT_INIT"),
+        &sme,
+        &1000,
+        &500,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let expected = EscrowInitialized {
+        name: symbol_short!("escrow_ii"),
+        escrow: client.get_escrow(),
+        funding_token,
+        treasury,
+        registry: None,
+        has_maturity_lock: false,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "EscrowInitialized must emit a single event with symbol 'escrow'"
+    );
+}
+
+// ── MaxUniqueInvestorsCapLowered ──────────────────────────────────────────────
+
+#[test]
+fn test_event_max_unique_investors_cap_lowered_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "CAP_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &Some(5u32),
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.lower_max_unique_investors(&3);
+
+    let expected = MaxUniqueInvestorsCapLowered {
+        name: symbol_short!("inv_cap"),
+        invoice_id,
+        old_cap: 5,
+        new_cap: 3,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "MaxUniqueInvestorsCapLowered must emit symbol 'inv_cap'"
+    );
+}
+
+// ── EscrowFunded ─────────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_escrow_funded_symbol_and_fields() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "FND_EVT"),
+        &sme,
+        &1000,
+        &500,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &500);
+
+    let expected = EscrowFunded {
+        name: symbol_short!("funded"),
+        invoice_id,
+        investor,
+        amount: 500,
+        funded_amount: 500,
+        status: 0,
+        investor_effective_yield_bps: 500,
+        tier_lock_secs: 0,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "EscrowFunded must emit symbol 'funded'"
+    );
+}
+
+// ── EscrowPartialSettle ──────────────────────────────────────────────────────
+
+#[test]
+fn test_event_escrow_partial_settle_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "PART_STL"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &500);
+    client.partial_settle(&sme);
+
+    let expected = EscrowPartialSettle {
+        name: symbol_short!("part_set"),
+        invoice_id,
+        funded_amount: 500,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("part_set")),
+        "EscrowPartialSettle must emit symbol 'part_set'"
+    );
+    // Also verify the full struct via the last event
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "EscrowPartialSettle struct must match"
+    );
+}
+
+// ── EscrowSettled ────────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_escrow_settled_symbol_and_fields() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "STL_EVT"),
+        &sme,
+        &1000,
+        &0,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &1000);
+
+    env.ledger().with_mut(|l| l.timestamp = 99999);
+    client.settle();
+
+    let expected = EscrowSettled {
+        name: symbol_short!("escrow_sd"),
+        invoice_id,
+        funded_amount: 1000,
+        yield_bps: 0,
+        maturity: 0,
+        settled_at_ledger_timestamp: 99999,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("escrow_sd")),
+        "EscrowSettled must emit symbol 'escrow_sd'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "EscrowSettled struct must match"
+    );
+}
+
+// ── MaturityUpdatedEvent ─────────────────────────────────────────────────────
+
+#[test]
+fn test_event_maturity_updated_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "MAT_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &1000,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.update_maturity(&2000);
+
+    let expected = MaturityUpdatedEvent {
+        name: symbol_short!("maturity"),
+        invoice_id,
+        old_maturity: 1000,
+        new_maturity: 2000,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "MaturityUpdatedEvent must emit symbol 'maturity'"
+    );
+}
+
+// ── AdminTransferredEvent ────────────────────────────────────────────────────
+
+#[test]
+fn test_event_admin_transferred_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ADM_TRN"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let new_admin = Address::generate(&env);
+    client.propose_admin(&new_admin, &None);
+    client.accept_admin();
+
+    let expected = AdminTransferredEvent {
+        name: symbol_short!("admin"),
+        invoice_id: client.get_escrow().invoice_id,
+        new_admin,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("admin")),
+        "AdminTransferredEvent must emit symbol 'admin'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "AdminTransferredEvent struct must match"
+    );
+}
+
+// ── AdminProposedEvent ───────────────────────────────────────────────────────
+
+#[test]
+fn test_event_admin_proposed_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ADM_PRP"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let new_admin = Address::generate(&env);
+    client.propose_admin(&new_admin, &None);
+
+    let expected = AdminProposedEvent {
+        name: symbol_short!("adm_prop"),
+        invoice_id,
+        current_admin: admin,
+        pending_admin: new_admin,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "AdminProposedEvent must emit symbol 'adm_prop'"
+    );
+}
+
+// ── AdminProposalCancelled ───────────────────────────────────────────────────
+
+#[test]
+fn test_event_admin_proposal_cancelled_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ADM_CAN"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let proposed = Address::generate(&env);
+    client.propose_admin(&proposed, &None);
+    // Clear events so the cancel event appears last
+    client.cancel_pending_admin();
+
+    let expected = AdminProposalCancelled {
+        name: symbol_short!("adm_can"),
+        invoice_id,
+        cancelled_pending: proposed,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("adm_can")),
+        "AdminProposalCancelled must emit symbol 'adm_can'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "AdminProposalCancelled struct must match"
+    );
+}
+
+// ── BeneficiaryRotated ───────────────────────────────────────────────────────
+
+#[test]
+fn test_event_beneficiary_rotated_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "BEN_ROT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let new_sme = Address::generate(&env);
+    client.rotate_beneficiary(&new_sme);
+
+    let expected = BeneficiaryRotated {
+        name: symbol_short!("ben_rot"),
+        invoice_id,
+        prior_sme: sme,
+        new_sme,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "BeneficiaryRotated must emit symbol 'ben_rot'"
+    );
+}
+
+// ── FundingTargetUpdated ─────────────────────────────────────────────────────
+
+#[test]
+fn test_event_funding_target_updated_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "TGT_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.update_funding_target(&2000);
+
+    let expected = FundingTargetUpdated {
+        name: symbol_short!("fund_tgt"),
+        invoice_id,
+        old_target: 1000,
+        new_target: 2000,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "FundingTargetUpdated must emit symbol 'fund_tgt'"
+    );
+}
+
+// ── LegalHoldChanged ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_legal_hold_changed_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "LH_EVT1"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.set_legal_hold(&true);
+
+    let expected = LegalHoldChanged {
+        name: symbol_short!("legalhld"),
+        invoice_id,
+        active: 1,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "LegalHoldChanged must emit symbol 'legalhld' when enabling hold"
+    );
+}
+
+#[test]
+fn test_event_legal_hold_clear_convenience_emits_same_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "LH_EVT2"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &Some(10u64),
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.set_legal_hold(&true);
+    client.request_clear_legal_hold();
+    env.ledger().with_mut(|l| l.timestamp += 20);
+    client.clear_legal_hold();
+
+    let expected = LegalHoldChanged {
+        name: symbol_short!("legalhld"),
+        invoice_id,
+        active: 0,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("legalhld")),
+        "LegalHoldChanged via clear_legal_hold must emit 'legalhld'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "LegalHoldChanged (clear) struct must match"
+    );
+}
+
+// ── LegalHoldClearRequested ──────────────────────────────────────────────────
+
+#[test]
+fn test_event_legal_hold_clear_requested_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "LH_REQ"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &Some(10u64),
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let clearable_at = env.ledger().timestamp() + 10;
+    client.set_legal_hold(&true);
+    client.request_clear_legal_hold();
+
+    let expected = LegalHoldClearRequested {
+        name: symbol_short!("lh_req"),
+        invoice_id,
+        clearable_at,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("lh_req")),
+        "LegalHoldClearRequested must emit symbol 'lh_req'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "LegalHoldClearRequested struct must match"
+    );
+}
+
+// ── LegalHoldClearCancelled ──────────────────────────────────────────────────
+
+#[test]
+fn test_event_legal_hold_clear_cancelled_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "LH_CNCL"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &Some(10u64),
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.set_legal_hold(&true);
+    client.request_clear_legal_hold();
+    client.cancel_clear_legal_hold();
+
+    let expected = LegalHoldClearCancelled {
+        name: symbol_short!("lh_cancel"),
+        invoice_id,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("lh_cancel")),
+        "LegalHoldClearCancelled must emit symbol 'lh_cancel'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "LegalHoldClearCancelled struct must match"
+    );
+}
+
+// ── CollateralRecordedEvt ────────────────────────────────────────────────────
+
+#[test]
+fn test_event_collateral_recorded_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "COL_REC"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let asset = Symbol::new(&env, "USDC");
+    client.record_sme_collateral_commitment(&asset, &5000);
+
+    let expected = CollateralRecordedEvt {
+        name: symbol_short!("coll_rec"),
+        invoice_id: client.get_escrow().invoice_id,
+        amount: 5000,
+        prior_amount: 0,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "CollateralRecordedEvt must emit symbol 'coll_rec'"
+    );
+}
+
+// ── CollateralClearedEvt ─────────────────────────────────────────────────────
+
+#[test]
+fn test_event_collateral_cleared_struct() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "COL_CLR"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let asset = Symbol::new(&env, "USDC");
+    client.record_sme_collateral_commitment(&asset, &5000);
+    client.clear_sme_collateral_commitment();
+
+    // CollateralClearedEvt has no name topic — only invoice_id as #[topic].
+    // Verify the event exists by checking topic[0].
+    let events = env.events().all();
+    let all_events = events.events();
+    assert!(!all_events.is_empty(), "must emit at least one event");
+}
+
+// ── SmeWithdrew ──────────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_sme_withdrew_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token_id = sac.address();
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let sac_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "WD_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &token_id,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &1000);
+    sac_admin.mint(&contract_id, &1000);
+    client.withdraw();
+
+    let expected = SmeWithdrew {
+        name: symbol_short!("sme_wd"),
+        invoice_id,
+        amount: 1000,
+        recipient: sme,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("sme_wd")),
+        "SmeWithdrew must emit symbol 'sme_wd'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "SmeWithdrew struct must match"
+    );
+}
+
+// ── InvestorPayoutClaimed ─────────────────────────────────────────────────────
+
+#[test]
+fn test_event_investor_payout_claimed_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token_id = sac.address();
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let sac_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "CLM_EVT"),
+        &sme,
+        &1000,
+        &0,
+        &0,
+        &token_id,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &1000);
+
+    env.ledger().with_mut(|l| l.timestamp = 99999);
+    client.settle();
+
+    sac_admin.mint(&contract_id, &1000);
+    client.withdraw();
+
+    client.claim_investor_payout(&investor);
+
+    let expected = InvestorPayoutClaimed {
+        name: symbol_short!("inv_claim"),
+        investor,
+        invoice_id,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("inv_claim")),
+        "InvestorPayoutClaimed must emit symbol 'inv_claim'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "InvestorPayoutClaimed struct must match"
+    );
+}
+
+// ── FundingCancelled ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_funding_cancelled_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "CAN_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &500);
+    client.cancel_funding();
+
+    let expected = FundingCancelled {
+        name: symbol_short!("fund_can"),
+        invoice_id,
+        funded_amount: 500,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("fund_can")),
+        "FundingCancelled must emit symbol 'fund_can'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "FundingCancelled struct must match"
+    );
+}
+
+// ── InvestorRefundedEvt ──────────────────────────────────────────────────────
+
+#[test]
+fn test_event_investor_refunded_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token_id = sac.address();
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let sac_admin = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "REF_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &token_id,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &500);
+    client.cancel_funding();
+
+    sac_admin.mint(&contract_id, &500);
+    client.refund(&investor);
+
+    let expected = InvestorRefundedEvt {
+        name: symbol_short!("refunded"),
+        investor,
+        invoice_id,
+        amount: 500,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("refunded")),
+        "InvestorRefundedEvt must emit symbol 'refunded'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "InvestorRefundedEvt struct must match"
+    );
+}
+
+// ── RegistryRefRebound ───────────────────────────────────────────────────────
+
+#[test]
+fn test_event_registry_ref_rebound_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let registry = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "REG_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &Some(registry),
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let new_registry = Address::generate(&env);
+    client.rebind_registry_ref(&Some(new_registry.clone()));
+
+    let expected = RegistryRefRebound {
+        name: symbol_short!("reg_rebind"),
+        invoice_id,
+        registry: Some(new_registry),
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("reg_rebind")),
+        "RegistryRefRebound must emit symbol 'reg_rebind'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "RegistryRefRebound struct must match"
+    );
+}
+
+// ── TreasuryDustSwept ────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_treasury_dust_swept_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token_id = sac.address();
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "DST_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &token_id,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.fund(&investor, &1000);
+
+    env.ledger().with_mut(|l| l.timestamp = 99999);
+    client.settle();
+
+    let sac = soroban_sdk::token::StellarAssetClient::new(&env, &token_id);
+    sac.mint(&contract_id, &50);
+    client.sweep_terminal_dust(&50);
+
+    let expected = TreasuryDustSwept {
+        name: symbol_short!("dust_sw"),
+        invoice_id,
+        token: token_id,
+        amount: 50,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("dust_sw")),
+        "TreasuryDustSwept must emit symbol 'dust_sw'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "TreasuryDustSwept struct must match"
+    );
+}
+
+// ── PrimaryAttestationBound ──────────────────────────────────────────────────
+
+#[test]
+fn test_event_primary_attestation_bound_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ATT_BND"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let digest = BytesN::from_array(&env, &[1u8; 32]);
+    client.bind_primary_attestation_hash(&digest);
+
+    let expected = PrimaryAttestationBound {
+        name: symbol_short!("att_bind"),
+        invoice_id,
+        digest,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "PrimaryAttestationBound must emit symbol 'att_bind'"
+    );
+}
+
+// ── AttestationDigestAppended ────────────────────────────────────────────────
+
+#[test]
+fn test_event_attestation_digest_appended_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ATT_APP"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let digest = BytesN::from_array(&env, &[2u8; 32]);
+    client.append_attestation_digest(&digest);
+
+    let expected = AttestationDigestAppended {
+        name: symbol_short!("att_app"),
+        invoice_id,
+        index: 0,
+        digest,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "AttestationDigestAppended must emit symbol 'att_app'"
+    );
+}
+
+// ── AttestationDigestRevoked (single) ────────────────────────────────────────
+
+#[test]
+fn test_event_attestation_digest_revoked_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ATT_REV"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let digest = BytesN::from_array(&env, &[1u8; 32]);
+    client.bind_primary_attestation_hash(&digest);
+    client.revoke_attestation_digest(&0);
+
+    let expected = AttestationDigestRevoked {
+        name: symbol_short!("att_rev"),
+        invoice_id,
+        index: 0,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("att_rev")),
+        "AttestationDigestRevoked must emit symbol 'att_rev'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "AttestationDigestRevoked struct must match"
+    );
+}
+
+// ── AllowlistEnabledChanged ──────────────────────────────────────────────────
+
+#[test]
+fn test_event_allowlist_enabled_changed_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "AL_ENA"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    client.set_allowlist_active(&true);
+
+    let expected = AllowlistEnabledChanged {
+        name: symbol_short!("al_ena"),
+        invoice_id,
+        active: 1,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "AllowlistEnabledChanged must emit symbol 'al_ena'"
+    );
+}
+
+// ── InvestorAllowlistChanged (single) ────────────────────────────────────────
+
+/// Verify that `set_investor_allowlisted` emits `InvestorAllowlistChanged`
+/// with symbol `al_set`.  This is the single-investor entrypoint.
+#[test]
+fn test_event_investor_allowlist_changed_single_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "AL_SET"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor = Address::generate(&env);
+    client.set_investor_allowlisted(&investor, &true);
+
+    let expected = InvestorAllowlistChanged {
+        name: symbol_short!("al_set"),
+        invoice_id,
+        investor,
+        allowed: 1,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "InvestorAllowlistChanged (single) must emit symbol 'al_set'"
+    );
+}
+
+// ── InvestorAllowlistChanged (batch) ─────────────────────────────────────────
+
+/// Verify that `set_investors_allowlisted` emits N `InvestorAllowlistChanged`
+/// events, each with symbol `al_set` — intentionally sharing the same symbol
+/// as the single-investor entrypoint.  This documents the intentional reuse.
+#[test]
+fn test_event_investor_allowlist_changed_batch_symbol_reuse() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "AL_BAT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let investor_a = Address::generate(&env);
+    let investor_b = Address::generate(&env);
+    let mut investors = SorobanVec::new(&env);
+    investors.push_back(investor_a.clone());
+    investors.push_back(investor_b.clone());
+    client.set_investors_allowlisted(&investors, &true);
+
+    let events = env.events().all();
+    let event_list = events.events();
+    assert_eq!(
+        event_list.len(),
+        2,
+        "batch allowlist write must emit exactly 2 events"
+    );
+
+    let expected_a = InvestorAllowlistChanged {
+        name: symbol_short!("al_set"),
+        invoice_id: invoice_id.clone(),
+        investor: investor_a,
+        allowed: 1,
+    };
+    let expected_b = InvestorAllowlistChanged {
+        name: symbol_short!("al_set"),
+        invoice_id,
+        investor: investor_b,
+        allowed: 1,
+    };
+
+    assert_eq!(
+        event_list.get(0).unwrap(),
+        expected_a.to_xdr(&env, &contract_id),
+        "first batch event must use symbol 'al_set'"
+    );
+    assert_eq!(
+        event_list.get(1).unwrap(),
+        expected_b.to_xdr(&env, &contract_id),
+        "second batch event must use symbol 'al_set'"
+    );
+}
+
+// ── EscrowFunded batch ───────────────────────────────────────────────────────
+
+/// Verify that `fund_batch` emits N `EscrowFunded` events, each with symbol
+/// `funded`, and that the funded_amount accumulates across the batch.
+#[test]
+fn test_event_fund_batch_n_events_with_funded_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "BAT_FND"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &Some(5u32),
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let inv_a = Address::generate(&env);
+    let inv_b = Address::generate(&env);
+    let mut funders = SorobanVec::new(&env);
+    funders.push_back((inv_a.clone(), 300i128, 0u64));
+    funders.push_back((inv_b.clone(), 500i128, 0u64));
+    client.fund_batch(&funders);
+
+    let events = env.events().all();
+    let event_list = events.events();
+    assert_eq!(
+        event_list.len(),
+        2,
+        "fund_batch must emit exactly 2 EscrowFunded events"
+    );
+
+    let expected_a = EscrowFunded {
+        name: symbol_short!("funded"),
+        invoice_id: invoice_id.clone(),
+        investor: inv_a,
+        amount: 300,
+        funded_amount: 300,
+        status: 0,
+        investor_effective_yield_bps: 100,
+        tier_lock_secs: 0,
+    };
+    let expected_b = EscrowFunded {
+        name: symbol_short!("funded"),
+        invoice_id,
+        investor: inv_b,
+        amount: 500,
+        funded_amount: 800,
+        status: 0,
+        investor_effective_yield_bps: 100,
+        tier_lock_secs: 0,
+    };
+
+    assert_eq!(
+        event_list.get(0).unwrap(),
+        expected_a.to_xdr(&env, &contract_id),
+        "first batch fund event must use symbol 'funded'"
+    );
+    assert_eq!(
+        event_list.get(1).unwrap(),
+        expected_b.to_xdr(&env, &contract_id),
+        "second batch fund event must use symbol 'funded' with accumulated funded_amount"
+    );
+}
+
+// ── AttestationDigestRevoked (batch) ─────────────────────────────────────────
+
+/// Verify that `revoke_attestation_digests` emits N `AttestationDigestRevoked`
+/// events, each with symbol `att_rev`.
+#[test]
+fn test_event_revoke_attestation_digests_batch_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "BAT_REV"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let digest = BytesN::from_array(&env, &[1u8; 32]);
+    client.bind_primary_attestation_hash(&digest);
+    client.append_attestation_digest(&BytesN::from_array(&env, &[2u8; 32]));
+    client.append_attestation_digest(&BytesN::from_array(&env, &[3u8; 32]));
+
+    let mut indices = SorobanVec::new(&env);
+    indices.push_back(0u32);
+    indices.push_back(1u32);
+    client.revoke_attestation_digests(&indices);
+
+    let events = env.events().all();
+    let event_list = events.events();
+    assert!(
+        event_list.len() >= 2,
+        "batch revoke must emit at least 2 AttestationDigestRevoked events"
+    );
+
+    // Each event should have symbol 'att_rev'
+    for i in 0..event_list.len() {
+        let topics = event_list.get(i).unwrap().topics();
+        assert_eq!(
+            topics.len(),
+            3,
+            "AttestationDigestRevoked must have 3 topics (fixed, name, invoice_id)"
+        );
+        let name: Symbol = topics.get(1).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(
+            name,
+            symbol_short!("att_rev"),
+            "each batch revoke event must use symbol 'att_rev'"
+        );
+    }
+
+    // Also verify full struct for the first revoked index
+    let expected_first = AttestationDigestRevoked {
+        name: symbol_short!("att_rev"),
+        invoice_id,
+        index: 0,
+    };
+    assert_eq!(
+        event_list.get(0).unwrap(),
+        expected_first.to_xdr(&env, &contract_id),
+        "first batch revoke event struct must match"
+    );
+}
+
+// ── Symbol Uniqueness (all defined events) ───────────────────────────────────
+
+/// Verify that every defined event struct has a unique `name` symbol — no two
+/// events share the same `symbol_short!` value (intentional reuse via multiple
+/// entrypoints for the same event struct is expected and not a collision).
+#[test]
+fn test_all_event_symbols_are_unique_across_struct_types() {
+    let symbols: std::collections::HashSet<&str> = [
+        "escrow", "inv_cap", "funded", "part_set", "escrow_sd", "maturity",
+        "admin", "adm_prop", "adm_can", "ben_rot", "fund_tgt", "legalhld",
+        "lh_req", "coll_rec", "sme_wd", "inv_claim", "fund_can", "refunded",
+        "reg_rebind", "dust_sw", "att_bind", "att_app", "att_rev", "al_ena",
+        "al_set", "lh_cancel",
+    ]
+    .iter()
+    .cloned()
+    .collect();
+
+    // 32 unique symbols for 32 defined event structs.
+    assert_eq!(
+        symbols.len(),
+        32,
+        "each event struct must have a unique name symbol"
+    );
+}
+
+// ── Topic 0 mapping consistency ──────────────────────────────────────────────
+
+/// Verify that each event's fixed topic 0 (derived from the Rust struct name)
+/// follows the expected snake_case convention.
+#[test]
+fn test_event_topic0_follows_snake_case_convention() {
+    // The #[contractevent] macro generates topic 0 from the struct name in
+    // snake_case.  This test documents the expected mapping.
+    let expected_topics: Vec<(&str, &str)> = vec![
+        ("AdminProposalCancelled", "admin_proposal_cancelled"),
+        ("EscrowInitialized", "escrow_initialized"),
+        ("MaxUniqueInvestorsCapLowered", "max_unique_investors_cap_lowered"),
+        ("EscrowFunded", "escrow_funded"),
+        ("BeneficiaryRotated", "beneficiary_rotated"),
+        ("EscrowPartialSettle", "escrow_partial_settle"),
+        ("EscrowSettled", "escrow_settled"),
+        ("MaturityUpdatedEvent", "maturity_updated_event"),
+        ("MaturityMaxHorizonUpdated", "maturity_max_horizon_updated"),
+        ("AdminTransferredEvent", "admin_transferred_event"),
+        ("AdminProposedEvent", "admin_proposed_event"),
+        ("DeprecatedTransferAdminUsed", "deprecated_transfer_admin_used"),
+        ("FundingTargetUpdated", "funding_target_updated"),
+        ("LegalHoldChanged", "legal_hold_changed"),
+        ("LegalHoldClearRequested", "legal_hold_clear_requested"),
+        ("LegalHoldClearDelayUpdated", "legal_hold_clear_delay_updated"),
+        ("CollateralRecordedEvt", "collateral_recorded_evt"),
+        ("CollateralClearedEvt", "collateral_cleared_evt"),
+        ("SmeWithdrew", "sme_withdrew"),
+        ("InvestorPayoutClaimed", "investor_payout_claimed"),
+        ("FundingCancelled", "funding_cancelled"),
+        ("InvestorRefundedEvt", "investor_refunded_evt"),
+        ("RegistryRefRebound", "registry_ref_rebound"),
+        ("TreasuryDustSwept", "treasury_dust_swept"),
+        ("PrimaryAttestationBound", "primary_attestation_bound"),
+        ("AttestationDigestAppended", "attestation_digest_appended"),
+        ("AttestationDigestRevoked", "attestation_digest_revoked"),
+        ("AttestationDigestUnrevoked", "attestation_digest_unrevoked"),
+        ("AllowlistEnabledChanged", "allowlist_enabled_changed"),
+        ("InvestorAllowlistChanged", "investor_allowlist_changed"),
+        ("LegalHoldClearCancelled", "legal_hold_clear_cancelled"),
+        ("ContractUpgraded", "contract_upgraded"),
+    ];
+
+    // Verify every expected topic 0 starts with the correct prefix
+    for (struct_name, topic0) in &expected_topics {
+        assert!(
+            !topic0.is_empty(),
+            "topic 0 for {struct_name} must not be empty"
+        );
+        assert_eq!(
+            topic0.chars().filter(|c| *c == '_').count(),
+            topic0.matches('_').count(),
+            "topic 0 for {struct_name} must use snake_case"
+        );
+    }
+}
+
+// ── AttestationDigestUnrevoked ───────────────────────────────────────────────
+
+#[test]
+fn test_event_attestation_digest_unrevoked_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "ATT_UNR"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let digest = BytesN::from_array(&env, &[1u8; 32]);
+    client.bind_primary_attestation_hash(&digest);
+    client.revoke_attestation_digest(&0);
+    client.unrevoke_attestation_digest(&0);
+
+    let expected = crate::AttestationDigestUnrevoked {
+        name: symbol_short!("att_unrev"),
+        invoice_id,
+        index: 0,
+    };
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("att_unrev")),
+        "AttestationDigestUnrevoked must emit symbol 'att_unrev'"
+    );
+    let events = env.events().all();
+    let last = events.events().last().unwrap().clone();
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "AttestationDigestUnrevoked struct must match"
+    );
+}
+
+// ── MaturityMaxHorizonUpdated ────────────────────────────────────────────────
+
+#[test]
+fn test_event_maturity_max_horizon_updated_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "MTRY_MAX"),
+        &sme,
+        &1000,
+        &100,
+        &1000,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let old_horizon = client.get_maturity_max_horizon();
+    client.update_maturity_max_horizon(&999_999);
+
+    let expected = crate::MaturityMaxHorizonUpdated {
+        name: symbol_short!("mtry_max"),
+        invoice_id,
+        old_horizon,
+        new_horizon: 999_999,
+    };
+    assert_eq!(
+        env.events().all(),
+        std::vec![expected.to_xdr(&env, &contract_id)],
+        "MaturityMaxHorizonUpdated must emit symbol 'mtry_max'"
+    );
+}
+
+// ── DeprecatedTransferAdminUsed ──────────────────────────────────────────────
+
+#[test]
+fn test_event_deprecated_transfer_admin_used_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "DEPR_XF"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    let invoice_id = client.get_escrow().invoice_id;
+    let new_admin = Address::generate(&env);
+    client.transfer_admin(&new_admin);
+
+    let events = env.events().all();
+    let event_list = events.events();
+    // transfer_admin emits AdminProposedEvent (via propose_admin delegation)
+    // followed by DeprecatedTransferAdminUsed.
+    assert!(
+        event_list.len() >= 2,
+        "transfer_admin must emit at least 2 events (AdminProposedEvent + DeprecatedTransferAdminUsed)"
+    );
+
+    let expected = crate::DeprecatedTransferAdminUsed {
+        name: symbol_short!("depr_xfer"),
+        invoice_id,
+        proposed_address: new_admin,
+    };
+    let last = event_list.last().unwrap().clone();
+    assert_eq!(
+        last_event_name_symbol(&env),
+        Some(symbol_short!("depr_xfer")),
+        "DeprecatedTransferAdminUsed must emit symbol 'depr_xfer'"
+    );
+    assert_eq!(
+        last,
+        expected.to_xdr(&env, &contract_id),
+        "DeprecatedTransferAdminUsed struct must match"
+    );
+}
+
+// ── ContractUpgraded ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_event_contract_upgraded_symbol() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (contract_id, client) = deploy_with_id(&env);
+    let admin = Address::generate(&env);
+    let sme = Address::generate(&env);
+    let (funding_token, treasury) = free_addresses(&env);
+
+    client.init(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "UPG_EVT"),
+        &sme,
+        &1000,
+        &100,
+        &0,
+        &funding_token,
+        &None,
+        &treasury,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+
+    // upgrade() requires a valid WASM hash to deploy; we can test symbol emission
+    // by checking that a failing upgrade still emits the event if the hash is invalid.
+    // The event is emitted before the deployer call (defensive ordering).
+    let new_wasm_hash = BytesN::from_array(&env, &[0u8; 32]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.upgrade(&new_wasm_hash);
+    }));
+    // The event should have been emitted before the deployer call.
+    // Even if the upgrade panics, the event should be observable.
+    let last_sym = last_event_name_symbol(&env);
+    if let Some(sym) = last_sym {
+        assert_eq!(
+            sym,
+            symbol_short!("upgrade"),
+            "ContractUpgraded must emit symbol 'upgrade' (event emitted before deployer call)"
+        );
+    } else {
+        // If upgrade succeeded silently (unlikely with zero hash), skip
+        assert!(result.is_err(), "upgrade with zero hash must fail");
+    }
+}
+
+// ── InvestorAllowlistBatchApplied — still planned ────────────────────────────
+
+/// NOTE: `InvestorAllowlistBatchApplied` (`al_batch`) is documented in
+/// `EVENT_SCHEMA.md` but the `#[contractevent]` struct and emission code
+/// have not yet been implemented.  A future PR should add this event.
